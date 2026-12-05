@@ -1,0 +1,37 @@
+diff --git a/VoodooInput/VoodooInput.cpp b/VoodooInput/VoodooInput.cpp
+index 01dc650..ee87d8c 100644
+--- a/VoodooInput/VoodooInput.cpp
++++ b/VoodooInput/VoodooInput.cpp
+@@ -100,20 +100,26 @@ bool VoodooInput::willTerminate(IOService* provider, IOOptionBits options) {
+ 
+ void VoodooInput::stop(IOService *provider) {
+     if (simulator) {
+-        simulator->stop(this);
+-        simulator->detach(this);
++        if (!isInactive() && !simulator->isInactive()) {
++            simulator->stop(this);
++            simulator->detach(this);
++        }
+         OSSafeReleaseNULL(simulator);
+     }
+     
+     if (actuator) {
+-        actuator->stop(this);
+-        actuator->detach(this);
++        if (!isInactive() && !actuator->isInactive()) {
++            actuator->stop(this);
++            actuator->detach(this);
++        }
+         OSSafeReleaseNULL(actuator);
+     }
+     
+     if (trackpoint) {
+-        trackpoint->stop(this);
+-        trackpoint->detach(this);
++        if (!isInactive() && !trackpoint->isInactive()) {
++            trackpoint->stop(this);
++            trackpoint->detach(this);
++        }
+         OSSafeReleaseNULL(trackpoint);
+     }
+     

@@ -1,0 +1,134 @@
+#ifndef VOODOO_USB_PTP_HPP
+#define VOODOO_USB_PTP_HPP
+
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOService.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/hid/IOHIDDevice.h>
+#include <IOKit/hid/IOHIDInterface.h>
+#include <IOKit/pwr_mgt/IOPM.h>
+
+#include "VoodooInputMultitouch/VoodooInputMessages.h"
+
+class VoodooUSBPTPDriver;
+
+// ============================================================================
+// VoodooUSBPTPConsumerHID: Lightweight IOHIDDevice forwarding top-row Consumer
+// keys (Volume, Mute, Media, Screen Brightness) so macOS handles them natively.
+// ============================================================================
+class VoodooUSBPTPConsumerHID : public IOHIDDevice {
+    OSDeclareDefaultStructors(VoodooUSBPTPConsumerHID);
+
+private:
+    IOBufferMemoryDescriptor *reportBuf {nullptr};
+    UInt32 vendorID {0};
+    UInt32 productID {0};
+    bool stopped {false};
+
+public:
+    bool initWithDeviceIDs(UInt32 vid, UInt32 pid);
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    bool willTerminate(IOService *provider, IOOptionBits options) override;
+
+    IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
+    OSNumber *newVendorIDNumber() const override;
+    OSNumber *newProductIDNumber() const override;
+    OSString *newProductString() const override;
+    OSString *newTransportString() const override;
+    OSNumber *newPrimaryUsagePageNumber() const override;
+    OSNumber *newPrimaryUsageNumber() const override;
+
+    void sendConsumerUsage(UInt16 usage);
+};
+
+// ============================================================================
+// VoodooUSBPTPNub: Child IOService that VoodooInput.kext attaches to.
+// ============================================================================
+class VoodooUSBPTPNub : public IOService {
+    OSDeclareDefaultStructors(VoodooUSBPTPNub);
+
+private:
+    IOService *voodooInput {nullptr};
+    UInt32 logicalMaxX {1433};
+    UInt32 logicalMaxY {716};
+    UInt32 physicalMaxX {10420};
+    UInt32 physicalMaxY {5220};
+
+public:
+    bool initWithDimensions(UInt32 logX, UInt32 logY, UInt32 physX, UInt32 physY);
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    bool handleOpen(IOService *forClient, IOOptionBits options, void *arg) override;
+    void handleClose(IOService *forClient, IOOptionBits options) override;
+    bool handleIsOpen(const IOService *forClient) const override;
+
+    void sendVoodooEvent(VoodooInputEvent *event);
+};
+
+// ============================================================================
+// VoodooUSBPTPDriver: Pure IOService driver for USB Precision Touchpads.
+// Zero inheritance from private IOHIDEventDriver -> safe across macOS ABI.
+// ============================================================================
+class VoodooUSBPTPDriver : public IOService {
+    OSDeclareDefaultStructors(VoodooUSBPTPDriver);
+
+private:
+    // Defaults for H3C MegaBook 14 (0x1c4f:0x0086); overridable via Info.plist
+    static constexpr UInt32 kDefaultLogicalMaxX = 1433;
+    static constexpr UInt32 kDefaultLogicalMaxY = 716;
+    static constexpr UInt32 kDefaultPhysicalMaxX = 10420; // 104.20 mm (0.01 mm units)
+    static constexpr UInt32 kDefaultPhysicalMaxY = 5220;  //  52.20 mm (0.01 mm units)
+
+    static constexpr UInt32 kReportIdConsumer = 0x02;
+    static constexpr UInt32 kReportIdPTP = 0x03;
+    static constexpr UInt32 kReportIdInputMode = 0x07;
+    static constexpr UInt32 kReportIdSwitches = 0x08;
+    static constexpr UInt32 kReportIdMouse = 0x09;
+
+    IOHIDInterface *hidInterface {nullptr};
+    VoodooUSBPTPNub *ptpNub {nullptr};
+    VoodooUSBPTPConsumerHID *consumerDev {nullptr};
+    IOWorkLoop *workLoop {nullptr};
+    IOTimerEventSource *reinitTimer {nullptr};
+
+    UInt32 logicalMaxX {kDefaultLogicalMaxX};
+    UInt32 logicalMaxY {kDefaultLogicalMaxY};
+    UInt32 physicalMaxX {kDefaultPhysicalMaxX};
+    UInt32 physicalMaxY {kDefaultPhysicalMaxY};
+
+    bool interfaceOpen {false};
+    bool ptpEnabled {false};
+    bool reinitScheduled {false};
+    bool isAwake {true};
+
+    static void interruptReportCallback(
+        OSObject *target,
+        AbsoluteTime timestamp,
+        IOMemoryDescriptor *report,
+        IOHIDReportType type,
+        UInt32 reportID,
+        void *refcon);
+
+    IOReturn sendFeatureReport(UInt32 reportID, UInt8 value);
+    void onReinitTimer(IOTimerEventSource *sender);
+    void handleInterruptReport(
+        AbsoluteTime timestamp,
+        IOMemoryDescriptor *report,
+        IOHIDReportType type,
+        UInt32 reportID);
+    void parsePTPReport(AbsoluteTime timestamp, const UInt8 *payload);
+
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    bool willTerminate(IOService *provider, IOOptionBits options) override;
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+
+    void schedulePTPReinit(UInt32 delayMs);
+    bool enablePTPMode();
+};
+
+#endif // VOODOO_USB_PTP_HPP

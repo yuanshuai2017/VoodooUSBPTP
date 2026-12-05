@@ -1,0 +1,18 @@
+# Build outputs
+build/
+*.o
+*.dSYM/
+tools/ptp_probe
+
+# External dependencies (cloned locally, not vendored)
+external/
+VoodooInput/
+MacKernelSDK/
+Lilu/
+
+# macOS / editor artifacts
+.DS_Store
+._*
+*.swp
+.vscode/
+.idea/
