@@ -223,7 +223,7 @@ def main():
 
     # 2. Build unified VoodooUSBPTP.kext (USB PTP + Consumer Keys + Kernel HID + Lilu IOHIDTerminateFix)
     vp_dir = ROOT / "VoodooUSBPTP"
-    vp_ver = "1.1.0"
+    vp_ver = "1.2.0"
     vp_ident = "org.voodoo.VoodooUSBPTP"
     vp_srcs = [
         vp_dir / "VoodooUSBPTP.cpp",

@@ -87,6 +87,9 @@ private:
     static constexpr UInt32 kReportIdSwitches = 0x08;
     static constexpr UInt32 kReportIdMouse = 0x09;
 
+    static constexpr UInt8 kMaxReinitRetries = 5;
+    static constexpr UInt32 kReinitDelaysMs[kMaxReinitRetries] = { 150, 300, 500, 800, 1200 };
+
     IOHIDInterface *hidInterface {nullptr};
     VoodooUSBPTPNub *ptpNub {nullptr};
     VoodooUSBPTPConsumerHID *consumerDev {nullptr};
@@ -98,6 +101,7 @@ private:
     UInt32 physicalMaxX {kDefaultPhysicalMaxX};
     UInt32 physicalMaxY {kDefaultPhysicalMaxY};
 
+    UInt8 reinitRetryCount {0};
     bool interfaceOpen {false};
     bool ptpEnabled {false};
     bool reinitScheduled {false};
@@ -127,8 +131,8 @@ public:
     bool willTerminate(IOService *provider, IOOptionBits options) override;
     IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
 
-    void schedulePTPReinit(UInt32 delayMs);
-    bool enablePTPMode();
+    void schedulePTPReinit(UInt32 delayMs, bool resetRetries = false);
+    IOReturn enablePTPMode();
 };
 
 #endif // VOODOO_USB_PTP_HPP

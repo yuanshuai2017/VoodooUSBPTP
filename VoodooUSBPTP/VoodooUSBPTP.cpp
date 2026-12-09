@@ -211,20 +211,28 @@ IOReturn VoodooUSBPTPDriver::sendFeatureReport(UInt32 reportID, UInt8 value) {
     return kr;
 }
 
-bool VoodooUSBPTPDriver::enablePTPMode() {
-    if (!interfaceOpen)
-        return false;
+IOReturn VoodooUSBPTPDriver::enablePTPMode() {
+    if (!interfaceOpen || isInactive())
+        return kIOReturnNotReady;
 
     IOReturn krMode = sendFeatureReport(kReportIdInputMode, 0x03);
-    IOReturn krSw = sendFeatureReport(kReportIdSwitches, 0x03);
+    IOReturn krSw = (krMode == kIOReturnSuccess)
+        ? sendFeatureReport(kReportIdSwitches, 0x03)
+        : krMode;
 
-    ptpEnabled = (krMode == kIOReturnSuccess);
-    IOLog("VoodooUSBPTP: enablePTPMode mode=0x%08x switches=0x%08x\n", krMode, krSw);
-    return ptpEnabled;
+    ptpEnabled = (krMode == kIOReturnSuccess && krSw == kIOReturnSuccess);
+    IOLog("VoodooUSBPTP: enablePTPMode mode=0x%08x switches=0x%08x (retry=%u)\n",
+          krMode, krSw, reinitRetryCount);
+    return ptpEnabled ? kIOReturnSuccess : (krMode != kIOReturnSuccess ? krMode : krSw);
 }
 
-void VoodooUSBPTPDriver::schedulePTPReinit(UInt32 delayMs) {
-    if (!reinitTimer || reinitScheduled || !interfaceOpen)
+void VoodooUSBPTPDriver::schedulePTPReinit(UInt32 delayMs, bool resetRetries) {
+    if (!reinitTimer || !interfaceOpen || isInactive())
+        return;
+    if (resetRetries) {
+        reinitRetryCount = 0;
+    }
+    if (reinitScheduled)
         return;
     reinitScheduled = true;
     reinitTimer->setTimeoutMS(delayMs);
@@ -232,7 +240,29 @@ void VoodooUSBPTPDriver::schedulePTPReinit(UInt32 delayMs) {
 
 void VoodooUSBPTPDriver::onReinitTimer(IOTimerEventSource *sender) {
     reinitScheduled = false;
-    enablePTPMode();
+    if (!interfaceOpen || isInactive())
+        return;
+
+    IOReturn kr = enablePTPMode();
+    if (kr == kIOReturnSuccess) {
+        reinitRetryCount = 0;
+        return;
+    }
+
+    // Stop retrying immediately if the device is physically gone or being terminated
+    if (kr == kIOReturnNotResponding || kr == kIOReturnAborted || kr == kIOReturnNoDevice) {
+        IOLog("VoodooUSBPTP: device offline (0x%08x), aborting PTP retries\n", kr);
+        reinitRetryCount = 0;
+        return;
+    }
+
+    if (reinitRetryCount + 1 < kMaxReinitRetries) {
+        reinitRetryCount++;
+        schedulePTPReinit(kReinitDelaysMs[reinitRetryCount], false);
+    } else {
+        IOLog("VoodooUSBPTP: gave up PTP re-enable after %u retries (last=0x%08x)\n",
+              kMaxReinitRetries, kr);
+    }
 }
 
 void VoodooUSBPTPDriver::interruptReportCallback(
@@ -306,8 +336,9 @@ bool VoodooUSBPTPDriver::start(IOService *provider) {
         }
     }
 
-    if (!enablePTPMode()) {
-        schedulePTPReinit(200);
+    reinitRetryCount = 0;
+    if (enablePTPMode() != kIOReturnSuccess) {
+        schedulePTPReinit(kReinitDelaysMs[0], true);
     }
 
     registerService();
@@ -328,7 +359,7 @@ IOReturn VoodooUSBPTPDriver::setPowerState(unsigned long powerStateOrdinal, IOSe
         }
     } else if (!isAwake) {
         IOLog("VoodooUSBPTP: Wake detected, scheduling PTP re-enable\n");
-        schedulePTPReinit(150);
+        schedulePTPReinit(kReinitDelaysMs[0], true);
     }
     isAwake = nowAwake;
     return kIOPMAckImplied;
@@ -339,6 +370,7 @@ bool VoodooUSBPTPDriver::willTerminate(IOService *provider, IOOptionBits options
         reinitTimer->cancelTimeout();
         reinitScheduled = false;
     }
+    reinitRetryCount = 0;
     if (hidInterface && interfaceOpen) {
         hidInterface->close(this);
         interfaceOpen = false;
@@ -486,6 +518,6 @@ void VoodooUSBPTPDriver::handleInterruptReport(
     }
 
     if (reportID == kReportIdMouse) {
-        schedulePTPReinit(50);
+        schedulePTPReinit(50, true);
     }
 }

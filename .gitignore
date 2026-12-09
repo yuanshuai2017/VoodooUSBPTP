@@ -10,6 +10,9 @@ VoodooInput/
 MacKernelSDK/
 Lilu/
 
+# Local aggregator status file (contains local absolute paths)
+STATUS.md
+
 # macOS / editor artifacts
 .DS_Store
 ._*

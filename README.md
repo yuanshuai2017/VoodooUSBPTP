@@ -10,7 +10,7 @@ Initially developed and verified on **H3C MegaBook 14** (Intel Core Ultra 200V /
   - Switches USB Precision Touchpad interfaces from fallback mouse mode (`Report ID 0x09`) into Windows Precision Touchpad mode (`Feature Report 0x07 = 0x03`, `0x08 = 0x03`).
   - Streams 125 Hz, 4-finger multitouch (`Report ID 0x03`), physical ClickPad button state, and hardware palm-rejection (`Confidence == 0` → `kMT2FingerTypePalm`) into `VoodooInput.kext`.
   - Pure `IOService` implementation (zero inheritance from private `IOHIDEventDriver`), avoiding macOS ABI breaks.
-  - Automatically re-enables PTP mode on system wake or if firmware reverts to mouse compatibility mode.
+  - Automatically re-enables PTP mode on system wake or if firmware reverts to mouse compatibility mode, using 5-step exponential backoff (`150/300/500/800/1200 ms`) to survive detachable Pogo Pin power bounce and aborting cleanly on physical unplug.
 - **Top-Row Consumer Function Keys (`VoodooUSBPTPConsumerHID`)**
   - Forwards `Report ID 0x02` (Mute `0x00E2`, Volume Down/Up `0x00EA`/`0x00E9`, Prev/Play/Next `0x00B6`/`0x00CD`/`0x00B5`, Screen Brightness Down/Up `0x0070`/`0x006F`) via a lightweight `IOHIDDevice` so macOS handles them natively.
 - **Pure Kernel USB HID Routing (`Info.plist`)**
