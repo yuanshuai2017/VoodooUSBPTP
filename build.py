@@ -223,7 +223,7 @@ def main():
 
     # 2. Build unified VoodooUSBPTP.kext (USB PTP + Consumer Keys + Kernel HID + Lilu IOHIDTerminateFix)
     vp_dir = ROOT / "VoodooUSBPTP"
-    vp_ver = "1.2.0"
+    vp_ver = "2.0.0"
     vp_ident = "org.voodoo.VoodooUSBPTP"
     vp_srcs = [
         vp_dir / "VoodooUSBPTP.cpp",
@@ -257,12 +257,12 @@ def main():
             "H3C MegaBook 14 USB PTP": {
                 "CFBundleIdentifier": vp_ident,
                 "IOClass": "VoodooUSBPTPDriver",
-                "IOProviderClass": "IOHIDInterface",
-                "IOProbeScore": 5000,
-                "VendorID": 7247,
-                "ProductID": 134,
-                "PrimaryUsagePage": 1,
-                "PrimaryUsage": 2,
+                "IOProviderClass": "IOUSBHostInterface",
+                "IOProbeScore": 200000,
+                "idVendor": 7247,
+                "idProduct": 134,
+                "bInterfaceNumber": 1,
+                "bConfigurationValue": 1,
                 "LogicalMaxX": 1433,
                 "LogicalMaxY": 716,
                 "PhysicalMaxX": 10420,
@@ -337,6 +337,7 @@ def main():
             "as.vit9696.Lilu": "1.2.0",
             "com.apple.driver.usb.IOUSBHostHIDDevice": "1.2",
             "com.apple.iokit.IOHIDFamily": "2.0",
+            "com.apple.iokit.IOUSBHostFamily": "1.2",
             "com.apple.kpi.bsd": "10.0.0",
             "com.apple.kpi.dsep": "10.0.0",
             "com.apple.kpi.iokit": "10.0.0",

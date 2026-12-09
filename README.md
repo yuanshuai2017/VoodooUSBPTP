@@ -7,7 +7,8 @@ Initially developed and verified on **H3C MegaBook 14** (Intel Core Ultra 200V /
 ## Features
 
 - **Native macOS Multitouch Trackpad (`VoodooUSBPTPDriver` + `VoodooInput`)**
-  - Switches USB Precision Touchpad interfaces from fallback mouse mode (`Report ID 0x09`) into Windows Precision Touchpad mode (`Feature Report 0x07 = 0x03`, `0x08 = 0x03`).
+  - **Direct `IOUSBHostInterface` architecture (v2.0.0+)**: attaches directly to USB Interface 1 (`IOUSBHostInterface` + `IOUSBHostPipe`), completely bypassing `IOUSBHostHIDDevice`'s brittle 364-byte EP0 HID Report Descriptor fetch that timed out (`1550 ms`) and left Interface 1 orphaned during detachable Pogo Pin power bounce.
+  - Disables USB idle suspend on the trackpad interface (`setIdlePolicy(0)`), switches firmware from fallback mouse mode (`Report ID 0x09`) into Windows Precision Touchpad mode via USB HID Class `SET_REPORT` (`Feature Report 0x07 = 0x03`, `0x08 = 0x03`), and runs asynchronous stall/error recovery on the Interrupt IN pipe.
   - Streams 125 Hz, 4-finger multitouch (`Report ID 0x03`), physical ClickPad button state, and hardware palm-rejection (`Confidence == 0` → `kMT2FingerTypePalm`) into `VoodooInput.kext`.
   - Pure `IOService` implementation (zero inheritance from private `IOHIDEventDriver`), avoiding macOS ABI breaks.
   - Automatically re-enables PTP mode on system wake or if firmware reverts to mouse compatibility mode, using 5-step exponential backoff (`150/300/500/800/1200 ms`) to survive detachable Pogo Pin power bounce and aborting cleanly on physical unplug.
@@ -23,7 +24,7 @@ Initially developed and verified on **H3C MegaBook 14** (Intel Core Ultra 200V /
 
 | Device | VID:PID | Interface | Resolution / Physical Size |
 | :--- | :--- | :--- | :--- |
-| H3C MegaBook 14 Magnetic Keyboard (SiGma Micro) | `0x1c4f:0x0086` | `MI_01` (`UsagePage=1, Usage=2`) | `1433 × 716` (`104.20 mm × 52.20 mm`, 125 Hz, 4-finger) |
+| H3C MegaBook 14 Magnetic Keyboard (SiGma Micro) | `0x1c4f:0x0086` | `MI_01` (`bInterfaceNumber=1, bConfigurationValue=1`) | `1433 × 716` (`104.20 mm × 52.20 mm`, 125 Hz, 4-finger) |
 
 ## Repository Layout
 
@@ -91,8 +92,9 @@ Outputs are generated under `build/`:
 Verify after reboot:
 
 ```bash
-# Confirm kexts are loaded
+# Confirm kexts are loaded & direct IOUSBHostInterface driver attached
 kmutil showloaded | grep -iE "VoodooUSBPTP|VoodooInput"
+ioreg -r -c VoodooUSBPTPDriver -d 3 | grep "+-o "
 
 # Confirm Lilu IOHIDDevice terminate hooks are active (routed: 1)
 sysctl debug.vusbptp
@@ -106,7 +108,7 @@ sysctl debug.vusbptp
 ## Adding Other USB Precision Touchpads
 
 1. Build and run `tools/ptp_probe.c` with your device's VID/PID to verify Feature Report IDs (`Input Mode`, `Surface/Button Switch`) and input report layout.
-2. Add a new personality under `IOKitPersonalities` in `build.py` specifying `VendorID`, `ProductID`, `PrimaryUsagePage`, `PrimaryUsage`, `LogicalMaxX`, `LogicalMaxY`, `PhysicalMaxX`, and `PhysicalMaxY`.
+2. Add a new personality under `IOKitPersonalities` in `build.py` with `IOProviderClass = IOUSBHostInterface`, `IOProbeScore = 200000`, `idVendor`, `idProduct`, `bInterfaceNumber`, `bConfigurationValue`, `LogicalMaxX`, `LogicalMaxY`, `PhysicalMaxX`, and `PhysicalMaxY`.
 
 ## Credits & Third-Party Licenses
 

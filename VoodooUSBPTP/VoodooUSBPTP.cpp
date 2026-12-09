@@ -1,6 +1,7 @@
 #include "VoodooUSBPTP.hpp"
 
 #include <IOKit/IOLib.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 
 // ============================================================================
@@ -96,7 +97,7 @@ OSNumber *VoodooUSBPTPConsumerHID::newPrimaryUsageNumber() const {
 }
 
 void VoodooUSBPTPConsumerHID::sendConsumerUsage(UInt16 usage) {
-    if (!reportBuf)
+    if (!reportBuf || stopped)
         return;
     UInt8 *bytes = static_cast<UInt8 *>(reportBuf->getBytesNoCopy());
     if (!bytes)
@@ -174,7 +175,7 @@ void VoodooUSBPTPNub::sendVoodooEvent(VoodooInputEvent *event) {
 }
 
 // ============================================================================
-// VoodooUSBPTPDriver
+// VoodooUSBPTPDriver (Direct IOUSBHostInterface)
 // ============================================================================
 
 #define super IOService
@@ -191,33 +192,36 @@ IOService *VoodooUSBPTPDriver::probe(IOService *provider, SInt32 *score) {
         IOLog("VoodooUSBPTP: Disabled via -vusbptpoff boot-arg\n");
         return nullptr;
     }
-    if (!OSDynamicCast(IOHIDInterface, provider)) {
+    if (!OSDynamicCast(IOUSBHostInterface, provider)) {
         return nullptr;
     }
     return super::probe(provider, score);
 }
 
-IOReturn VoodooUSBPTPDriver::sendFeatureReport(UInt32 reportID, UInt8 value) {
-    if (!hidInterface || !interfaceOpen)
+IOReturn VoodooUSBPTPDriver::sendHIDFeatureReport(UInt8 reportID, UInt8 value) {
+    if (!usbInterface || !interfaceOpen || isInactive())
         return kIOReturnNotReady;
 
-    UInt8 bytes[2] = { static_cast<UInt8>(reportID & 0xFF), value };
-    IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::withBytes(bytes, sizeof(bytes), kIODirectionOut);
-    if (!desc)
-        return kIOReturnNoMemory;
+    // USB HID Class SET_REPORT (Feature) over EP0
+    StandardUSB::DeviceRequest req;
+    req.bmRequestType = 0x21; // Host-to-Device | Class | Interface
+    req.bRequest = 0x09;      // HID SET_REPORT
+    req.wValue = static_cast<uint16_t>((0x03U << 8) | reportID); // 0x03 = Feature
+    req.wIndex = interfaceNumber;
+    req.wLength = 2;
 
-    IOReturn kr = hidInterface->setReport(desc, kIOHIDReportTypeFeature, reportID, 0);
-    desc->release();
-    return kr;
+    UInt8 bytes[2] = { reportID, value };
+    uint32_t transferred = 0;
+    return usbInterface->deviceRequest(req, bytes, transferred, 1000);
 }
 
 IOReturn VoodooUSBPTPDriver::enablePTPMode() {
     if (!interfaceOpen || isInactive())
         return kIOReturnNotReady;
 
-    IOReturn krMode = sendFeatureReport(kReportIdInputMode, 0x03);
+    IOReturn krMode = sendHIDFeatureReport(kReportIdInputMode, 0x03);
     IOReturn krSw = (krMode == kIOReturnSuccess)
-        ? sendFeatureReport(kReportIdSwitches, 0x03)
+        ? sendHIDFeatureReport(kReportIdSwitches, 0x03)
         : krMode;
 
     ptpEnabled = (krMode == kIOReturnSuccess && krSw == kIOReturnSuccess);
@@ -249,7 +253,6 @@ void VoodooUSBPTPDriver::onReinitTimer(IOTimerEventSource *sender) {
         return;
     }
 
-    // Stop retrying immediately if the device is physically gone or being terminated
     if (kr == kIOReturnNotResponding || kr == kIOReturnAborted || kr == kIOReturnNoDevice) {
         IOLog("VoodooUSBPTP: device offline (0x%08x), aborting PTP retries\n", kr);
         reinitRetryCount = 0;
@@ -265,17 +268,103 @@ void VoodooUSBPTPDriver::onReinitTimer(IOTimerEventSource *sender) {
     }
 }
 
-void VoodooUSBPTPDriver::interruptReportCallback(
-    OSObject *target,
-    AbsoluteTime timestamp,
-    IOMemoryDescriptor *report,
-    IOHIDReportType type,
-    UInt32 reportID,
-    void *refcon) {
+void VoodooUSBPTPDriver::scheduleReadRecovery(UInt32 delayMs, bool clearStall) {
+    if (!readRecoverTimer || !interfaceOpen || isInactive())
+        return;
+    if (clearStall)
+        needClearStall = true;
+    if (readRecoverScheduled)
+        return;
+    readRecoverScheduled = true;
+    readRecoverTimer->setTimeoutMS(delayMs);
+}
 
-    VoodooUSBPTPDriver *self = OSDynamicCast(VoodooUSBPTPDriver, target);
-    if (self) {
-        self->handleInterruptReport(timestamp, report, type, reportID);
+void VoodooUSBPTPDriver::onReadRecoverTimer(IOTimerEventSource *sender) {
+    readRecoverScheduled = false;
+    if (!interfaceOpen || isInactive() || !interruptPipe)
+        return;
+
+    if (needClearStall) {
+        needClearStall = false;
+        IOReturn kr = interruptPipe->clearStall(true);
+        IOLog("VoodooUSBPTP: clearStall -> 0x%08x\n", kr);
+    }
+    submitInterruptRead();
+}
+
+IOReturn VoodooUSBPTPDriver::submitInterruptRead() {
+    if (!interruptPipe || !readBuffer || !interfaceOpen || isInactive())
+        return kIOReturnNotReady;
+
+    if (!OSCompareAndSwap(0, 1, &readInFlight)) {
+        return kIOReturnSuccess;
+    }
+
+    IOUSBHostCompletion completion;
+    completion.owner = this;
+    completion.action = &VoodooUSBPTPDriver::interruptReadComplete;
+    completion.parameter = nullptr;
+
+    IOReturn kr = interruptPipe->io(readBuffer, readBufSize, &completion, 0);
+    if (kr != kIOReturnSuccess) {
+        OSCompareAndSwap(1, 0, &readInFlight);
+        if (!isInactive() && interfaceOpen) {
+            IOLog("VoodooUSBPTP: interruptPipe->io failed: 0x%08x\n", kr);
+            if (kr != kIOReturnAborted && kr != kIOReturnNoDevice && kr != kIOReturnNotOpen) {
+                scheduleReadRecovery(100, kr == static_cast<IOReturn>(kUSBHostReturnPipeStalled));
+            }
+        }
+    }
+    return kr;
+}
+
+void VoodooUSBPTPDriver::interruptReadComplete(
+    void *owner,
+    void *parameter,
+    IOReturn status,
+    uint32_t bytesTransferred) {
+
+    VoodooUSBPTPDriver *self = static_cast<VoodooUSBPTPDriver *>(owner);
+    if (!self)
+        return;
+
+    OSCompareAndSwap(1, 0, &self->readInFlight);
+
+    if (!self->interfaceOpen || self->isInactive())
+        return;
+
+    if (status == kIOReturnSuccess && bytesTransferred > 0 && self->readBuffer) {
+        self->consecutiveReadErrors = 0;
+        AbsoluteTime now;
+        clock_get_uptime(&now);
+
+        UInt8 localBuf[64];
+        uint32_t copyLen = bytesTransferred > sizeof(localBuf) ? sizeof(localBuf) : bytesTransferred;
+        const UInt8 *src = static_cast<const UInt8 *>(self->readBuffer->getBytesNoCopy());
+        if (src) {
+            bcopy(src, localBuf, copyLen);
+            // Re-arm interrupt pipe before dispatching so we never drop 125 Hz packets
+            self->submitInterruptRead();
+            self->handleRawPacket(now, localBuf, copyLen);
+            return;
+        }
+        self->submitInterruptRead();
+        return;
+    }
+
+    // Fatal / disconnect statuses: stop reading cleanly
+    if (status == kIOReturnAborted || status == kIOReturnNoDevice ||
+        status == kIOReturnNotOpen || status == kIOReturnNotResponding) {
+        return;
+    }
+
+    // Transient error (e.g. stall or CRC glitch during Pogo Pin bounce): recover asynchronously
+    self->consecutiveReadErrors++;
+    if (self->consecutiveReadErrors <= 10) {
+        self->scheduleReadRecovery(50 * self->consecutiveReadErrors,
+                                   status == static_cast<IOReturn>(kUSBHostReturnPipeStalled));
+    } else {
+        IOLog("VoodooUSBPTP: too many interrupt read errors (last=0x%08x)\n", status);
     }
 }
 
@@ -283,8 +372,8 @@ bool VoodooUSBPTPDriver::start(IOService *provider) {
     if (!super::start(provider))
         return false;
 
-    hidInterface = OSDynamicCast(IOHIDInterface, provider);
-    if (!hidInterface)
+    usbInterface = OSDynamicCast(IOUSBHostInterface, provider);
+    if (!usbInterface)
         return false;
 
     if (auto *num = OSDynamicCast(OSNumber, getProperty("LogicalMaxX"))) logicalMaxX = num->unsigned32BitValue();
@@ -292,11 +381,60 @@ bool VoodooUSBPTPDriver::start(IOService *provider) {
     if (auto *num = OSDynamicCast(OSNumber, getProperty("PhysicalMaxX"))) physicalMaxX = num->unsigned32BitValue();
     if (auto *num = OSDynamicCast(OSNumber, getProperty("PhysicalMaxY"))) physicalMaxY = num->unsigned32BitValue();
 
-    if (!hidInterface->open(this, 0, &VoodooUSBPTPDriver::interruptReportCallback, nullptr)) {
-        IOLog("VoodooUSBPTP: failed to open IOHIDInterface\n");
+    const StandardUSB::ConfigurationDescriptor *cfgDesc = usbInterface->getConfigurationDescriptor();
+    const StandardUSB::InterfaceDescriptor *intfDesc = usbInterface->getInterfaceDescriptor();
+    if (!cfgDesc || !intfDesc) {
+        IOLog("VoodooUSBPTP: missing USB descriptors\n");
+        return false;
+    }
+    interfaceNumber = intfDesc->bInterfaceNumber;
+
+    // Locate Interrupt IN endpoint on this interface
+    UInt8 epAddr = 0;
+    UInt32 epMaxPkt = 64;
+    const StandardUSB::EndpointDescriptor *ep = nullptr;
+    while ((ep = StandardUSB::getNextEndpointDescriptor(cfgDesc, intfDesc, ep)) != nullptr) {
+        bool isIn = (ep->bEndpointAddress & 0x80) != 0;
+        bool isInterrupt = (ep->bmAttributes & 0x03) == 0x03;
+        if (isIn && isInterrupt) {
+            epAddr = ep->bEndpointAddress;
+            UInt32 mps = static_cast<UInt32>(ep->wMaxPacketSize & 0x07FF);
+            if (mps >= 25 && mps <= 64) {
+                epMaxPkt = mps;
+            }
+            break;
+        }
+    }
+    if (epAddr == 0) {
+        IOLog("VoodooUSBPTP: no Interrupt IN endpoint found on interface %u\n", interfaceNumber);
+        return false;
+    }
+
+    if (!usbInterface->open(this)) {
+        IOLog("VoodooUSBPTP: failed to open IOUSBHostInterface\n");
         return false;
     }
     interfaceOpen = true;
+
+    // Disable idle suspend on this interface so Pogo Pin firmware never drops out
+    usbInterface->setIdlePolicy(0);
+
+    interruptPipe = usbInterface->copyPipe(epAddr);
+    if (!interruptPipe) {
+        IOLog("VoodooUSBPTP: copyPipe(0x%02x) failed\n", epAddr);
+        usbInterface->close(this);
+        interfaceOpen = false;
+        return false;
+    }
+
+    readBufSize = epMaxPkt;
+    readBuffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionIn, readBufSize);
+    if (!readBuffer) {
+        OSSafeReleaseNULL(interruptPipe);
+        usbInterface->close(this);
+        interfaceOpen = false;
+        return false;
+    }
 
     workLoop = IOWorkLoop::workLoop();
     if (workLoop) {
@@ -305,6 +443,12 @@ bool VoodooUSBPTPDriver::start(IOService *provider) {
             OSMemberFunctionCast(IOTimerEventSource::Action, this, &VoodooUSBPTPDriver::onReinitTimer));
         if (reinitTimer) {
             workLoop->addEventSource(reinitTimer);
+        }
+        readRecoverTimer = IOTimerEventSource::timerEventSource(
+            this,
+            OSMemberFunctionCast(IOTimerEventSource::Action, this, &VoodooUSBPTPDriver::onReadRecoverTimer));
+        if (readRecoverTimer) {
+            workLoop->addEventSource(readRecoverTimer);
         }
     }
 
@@ -324,8 +468,10 @@ bool VoodooUSBPTPDriver::start(IOService *provider) {
     }
 
     // Attach child IOHIDDevice for top-row Consumer keys (volume/media/brightness)
-    UInt32 vid = hidInterface->getVendorID();
-    UInt32 pid = hidInterface->getProductID();
+    UInt32 vid = 0x1c4f, pid = 0x0086;
+    if (auto *v = OSDynamicCast(OSNumber, usbInterface->getProperty("idVendor"))) vid = v->unsigned32BitValue();
+    if (auto *p = OSDynamicCast(OSNumber, usbInterface->getProperty("idProduct"))) pid = p->unsigned32BitValue();
+
     consumerDev = OSTypeAlloc(VoodooUSBPTPConsumerHID);
     if (consumerDev) {
         if (!consumerDev->initWithDeviceIDs(vid, pid) || !consumerDev->attach(this)) {
@@ -336,14 +482,18 @@ bool VoodooUSBPTPDriver::start(IOService *provider) {
         }
     }
 
+    // Start interrupt IN reading immediately, then switch firmware into PTP mode
+    consecutiveReadErrors = 0;
+    submitInterruptRead();
+
     reinitRetryCount = 0;
     if (enablePTPMode() != kIOReturnSuccess) {
         schedulePTPReinit(kReinitDelaysMs[0], true);
     }
 
     registerService();
-    IOLog("VoodooUSBPTP: started for VID=0x%04x PID=0x%04x (%ux%u, %ux%u 0.01mm)\n",
-          vid, pid, logicalMaxX, logicalMaxY, physicalMaxX, physicalMaxY);
+    IOLog("VoodooUSBPTP: direct-USB v2.0 started for VID=0x%04x PID=0x%04x if=%u ep=0x%02x mps=%u\n",
+          vid, pid, interfaceNumber, epAddr, readBufSize);
     return true;
 }
 
@@ -357,9 +507,14 @@ IOReturn VoodooUSBPTPDriver::setPowerState(unsigned long powerStateOrdinal, IOSe
             reinitTimer->cancelTimeout();
             reinitScheduled = false;
         }
+        if (readRecoverTimer) {
+            readRecoverTimer->cancelTimeout();
+            readRecoverScheduled = false;
+        }
     } else if (!isAwake) {
         IOLog("VoodooUSBPTP: Wake detected, scheduling PTP re-enable\n");
         schedulePTPReinit(kReinitDelaysMs[0], true);
+        scheduleReadRecovery(100, false);
     }
     isAwake = nowAwake;
     return kIOPMAckImplied;
@@ -370,16 +525,25 @@ bool VoodooUSBPTPDriver::willTerminate(IOService *provider, IOOptionBits options
         reinitTimer->cancelTimeout();
         reinitScheduled = false;
     }
+    if (readRecoverTimer) {
+        readRecoverTimer->cancelTimeout();
+        readRecoverScheduled = false;
+    }
     reinitRetryCount = 0;
-    if (hidInterface && interfaceOpen) {
-        hidInterface->close(this);
-        interfaceOpen = false;
+    interfaceOpen = false;
+
+    if (interruptPipe) {
+        interruptPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+    }
+    if (usbInterface && usbInterface->isOpen(this)) {
+        usbInterface->close(this);
     }
     return super::willTerminate(provider, options);
 }
 
 void VoodooUSBPTPDriver::stop(IOService *provider) {
     PMstop();
+    interfaceOpen = false;
 
     if (reinitTimer) {
         reinitTimer->cancelTimeout();
@@ -388,7 +552,23 @@ void VoodooUSBPTPDriver::stop(IOService *provider) {
         }
         OSSafeReleaseNULL(reinitTimer);
     }
+    if (readRecoverTimer) {
+        readRecoverTimer->cancelTimeout();
+        if (workLoop) {
+            workLoop->removeEventSource(readRecoverTimer);
+        }
+        OSSafeReleaseNULL(readRecoverTimer);
+    }
     OSSafeReleaseNULL(workLoop);
+
+    if (interruptPipe) {
+        interruptPipe->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted, this);
+        OSSafeReleaseNULL(interruptPipe);
+    }
+    if (usbInterface && usbInterface->isOpen(this)) {
+        usbInterface->close(this);
+    }
+    OSSafeReleaseNULL(readBuffer);
 
     // Children attached via attach(this) are terminated/stopped/detached by IOKit's
     // terminateWorker during shutdown or USB unplug. Only manually stop if not inactive.
@@ -408,12 +588,7 @@ void VoodooUSBPTPDriver::stop(IOService *provider) {
         OSSafeReleaseNULL(ptpNub);
     }
 
-    if (hidInterface && interfaceOpen) {
-        hidInterface->close(this);
-        interfaceOpen = false;
-    }
-
-    hidInterface = nullptr;
+    usbInterface = nullptr;
     ptpEnabled = false;
     super::stop(provider);
 }
@@ -476,43 +651,18 @@ void VoodooUSBPTPDriver::parsePTPReport(AbsoluteTime timestamp, const UInt8 *pay
     ptpNub->sendVoodooEvent(&event);
 }
 
-void VoodooUSBPTPDriver::handleInterruptReport(
-    AbsoluteTime timestamp,
-    IOMemoryDescriptor *report,
-    IOHIDReportType type,
-    UInt32 reportID) {
-
-    if (type != kIOHIDReportTypeInput || !report || !interfaceOpen)
+void VoodooUSBPTPDriver::handleRawPacket(AbsoluteTime timestamp, const UInt8 *buf, uint32_t len) {
+    if (!buf || len == 0)
         return;
 
-    IOByteCount len = report->getLength();
-    if (len == 0)
-        return;
-
-    UInt8 buf[32];
-    IOByteCount toRead = len > sizeof(buf) ? sizeof(buf) : len;
-    report->readBytes(0, buf, toRead);
-
-    if (reportID == kReportIdPTP) {
-        const UInt8 *payload = nullptr;
-        if (toRead >= 25 && buf[0] == kReportIdPTP) {
-            payload = buf + 1;
-        } else if (toRead >= 24) {
-            payload = buf;
-        }
-        if (payload) {
-            parsePTPReport(timestamp, payload);
-        }
+    UInt8 reportID = buf[0];
+    if (reportID == kReportIdPTP && len >= 25) {
+        parsePTPReport(timestamp, buf + 1);
         return;
     }
 
-    if (reportID == kReportIdConsumer && consumerDev) {
-        UInt16 usage = 0;
-        if (toRead >= 3 && buf[0] == kReportIdConsumer) {
-            usage = static_cast<UInt16>(buf[1] | (static_cast<UInt16>(buf[2]) << 8));
-        } else if (toRead >= 2) {
-            usage = static_cast<UInt16>(buf[0] | (static_cast<UInt16>(buf[1]) << 8));
-        }
+    if (reportID == kReportIdConsumer && len >= 3 && consumerDev) {
+        UInt16 usage = static_cast<UInt16>(buf[1] | (static_cast<UInt16>(buf[2]) << 8));
         consumerDev->sendConsumerUsage(usage);
         return;
     }
