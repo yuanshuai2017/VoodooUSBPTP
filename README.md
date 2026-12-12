@@ -1,5 +1,7 @@
 # VoodooUSBPTP
 
+**English** | [简体中文](README_CN.md)
+
 Native macOS **USB Precision Touchpad (USB-PTP)** & HID kernel driver built on `VoodooInput` and `Lilu`.
 
 Initially developed and verified on **H3C MegaBook 14** (Intel Core Ultra 200V / Lunar Lake, detachable magnetic keyboard `0x1c4f:0x0086`, **macOS 26.7.3 Tahoe**), and structured for easy extension to other USB-PTP trackpads via `Info.plist`.
